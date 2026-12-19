@@ -1,0 +1,25 @@
+modules:
+  confluence:spacePage:
+    - key: contextguard-ai-hello-world-space-page
+      resource: main
+      resolver:
+        function: resolver
+      render: native
+      title: contextguard-ai
+      route: hello-world
+  function:
+    - key: resolver
+      handler: index.handler
+resources:
+  - key: main
+    path: src/frontend/index.jsx
+permissions:
+  scopes:
+    - read:page:confluence
+    - read:space:confluence
+app:
+  runtime:
+    name: nodejs26.x
+    memoryMB: 256
+    architecture: arm64
+  id: ari:cloud:ecosystem::app/abbee509-9028-43ae-ac4b-cb343b517992
