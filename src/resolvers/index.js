@@ -5,24 +5,18 @@ const resolver = new Resolver();
 
 // ---------- Helper 1: turn Confluence's HTML into plain text ----------
 function htmlToText(html) {
-  return (
-    html
-      // put a line break after paragraphs, headings, list items, line breaks
-      .replace(/<\/(p|h[1-6]|li|tr|div)>/gi, "\n")
-      .replace(/<br\s*\/?>/gi, "\n")
-      // remove every other tag
-      .replace(/<[^>]+>/g, " ")
-      // fix a few common special characters
-      .replace(/&nbsp;/g, " ")
-      .replace(/&amp;/g, "&")
-      .replace(/&lt;/g, "<")
-      .replace(/&gt;/g, ">")
-      .replace(/&quot;/g, '"')
-      .replace(/&#39;/g, "'")
-      // tidy up extra spaces
-      .replace(/[ \t]+/g, " ")
-      .trim()
-  );
+  return html
+    .replace(/<\/(p|h[1-6]|li|tr|div)>/gi, "\n")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/[ \t]+/g, " ")
+    .trim();
 }
 
 // ---------- Helper 2: split text into small chunks ----------
@@ -49,31 +43,70 @@ function chunkText(text, maxLength = 500) {
   return chunks;
 }
 
-// ---------- Old Hello World function (kept so the screen still works) ----------
-resolver.define("getText", (req) => {
-  console.log(req);
-  return "Hello, world!";
-});
+// ---------- Read the space the app is opened in, return chunks ----------
+async function loadSpaceChunks(req) {
+  const spaceKey =
+    req.context &&
+    req.context.extension &&
+    req.context.extension.space &&
+    req.context.extension.space.key;
 
-// ---------- New function: read pages and return chunks ----------
-resolver.define("getPages", async () => {
+  let spacesUrl;
+  if (spaceKey) {
+    spacesUrl = route`/wiki/api/v2/spaces?keys=${spaceKey}`;
+  } else {
+    spacesUrl = route`/wiki/api/v2/spaces?limit=250`;
+  }
+
+  const spacesResponse = await api
+    .asUser()
+    .requestConfluence(spacesUrl, { headers: { Accept: "application/json" } });
+
+  if (!spacesResponse.ok) {
+    console.log(
+      "Spaces error:",
+      spacesResponse.status,
+      await spacesResponse.text(),
+    );
+    return {
+      error: `Could not read the space (status ${spacesResponse.status})`,
+    };
+  }
+
+  const spacesData = await spacesResponse.json();
+  const space = spaceKey
+    ? spacesData.results[0]
+    : spacesData.results.find((s) =>
+        s.name.toLowerCase().replace(/\s/g, "").includes("contextguard"),
+      );
+
+  if (!space) {
+    return { error: "Could not find the space to read." };
+  }
+
   const response = await api
     .asUser()
-    .requestConfluence(route`/wiki/api/v2/pages?limit=10&body-format=storage`, {
-      headers: { Accept: "application/json" },
-    });
+    .requestConfluence(
+      route`/wiki/api/v2/spaces/${space.id}/pages?limit=25&body-format=storage`,
+      { headers: { Accept: "application/json" } },
+    );
 
   if (!response.ok) {
-    const errorText = await response.text();
-    console.log("Confluence error:", response.status, errorText);
+    console.log("Pages error:", response.status, await response.text());
     return { error: `Confluence returned status ${response.status}` };
   }
 
   const data = await response.json();
   const baseUrl = data._links && data._links.base ? data._links.base : "";
 
+  const realPages = data.results.filter(
+    (p) =>
+      !p.title.startsWith("Template -") &&
+      p.title.toLowerCase() !== space.name.toLowerCase(),
+  );
+
   const chunks = [];
-  for (const page of data.results) {
+  for (const page of realPages) {
     const html = page.body && page.body.storage ? page.body.storage.value : "";
     const text = htmlToText(html);
     const pageUrl = baseUrl + (page._links ? page._links.webui : "");
@@ -90,7 +123,306 @@ resolver.define("getPages", async () => {
     });
   }
 
-  return { pageCount: data.results.length, chunks };
+  return { spaceName: space.name, pageCount: realPages.length, chunks };
+}
+
+// =====================================================================
+//  ANALYSIS: outdated detection + conflict candidates (no paid AI needed)
+// =====================================================================
+
+const WEEKDAYS = [
+  "monday",
+  "tuesday",
+  "wednesday",
+  "thursday",
+  "friday",
+  "saturday",
+  "sunday",
+];
+const TOOLS = ["jenkins", "github actions", "gitlab ci", "circleci", "travis"];
+const NUMBER_WORDS = {
+  one: 1,
+  two: 2,
+  three: 3,
+  four: 4,
+  five: 5,
+  six: 6,
+  seven: 7,
+  eight: 8,
+  nine: 9,
+  ten: 10,
+};
+const STOPWORDS = new Set([
+  "that",
+  "this",
+  "with",
+  "from",
+  "have",
+  "your",
+  "will",
+  "must",
+  "every",
+  "done",
+  "through",
+  "small",
+  "enough",
+  "which",
+  "should",
+  "their",
+  "there",
+  "about",
+  "guide",
+  "used",
+  "also",
+  "into",
+  "more",
+  "than",
+  "they",
+  "been",
+  "were",
+  "when",
+  "what",
+  "does",
+  "only",
+  "each",
+  "make",
+  "many",
+  "much",
+  "some",
+  "such",
+  "then",
+  "them",
+  "just",
+  "like",
+  "very",
+  "here",
+  "most",
+  "over",
+  "after",
+  "before",
+]);
+
+function shorten(text, max = 250) {
+  return text.length > max ? text.slice(0, max) + "..." : text;
+}
+
+// Turn a chunk into a set of "topic words" (cut to 6 letters so deploy/deployment match)
+function keywords(text) {
+  const words = text.toLowerCase().match(/[a-z]{4,}/g) || [];
+  const set = new Set();
+  for (const w of words) {
+    if (!STOPWORDS.has(w)) {
+      set.add(w.slice(0, 6));
+    }
+  }
+  return set;
+}
+
+// Pull out the "facts" we can compare: days, tools, versions, numbers
+function extractFacts(text) {
+  const lower = text.toLowerCase();
+  const withDigits = lower.replace(
+    /\b(one|two|three|four|five|six|seven|eight|nine|ten)\b/g,
+    (m) => String(NUMBER_WORDS[m]),
+  );
+
+  const facts = {
+    days: new Set(),
+    tools: new Set(),
+    node: new Set(),
+    version: new Set(),
+    counts: {},
+  };
+
+  WEEKDAYS.forEach((d) => {
+    if (lower.includes(d)) facts.days.add(d);
+  });
+  TOOLS.forEach((t) => {
+    if (lower.includes(t)) facts.tools.add(t);
+  });
+  for (const m of lower.matchAll(/node\.?js\s*v?(\d+)/g)) {
+    facts.node.add(m[1]);
+  }
+  for (const m of lower.matchAll(/version\s*(?:is\s*)?v?(\d+(?:\.\d+)?)/g)) {
+    facts.version.add(m[1]);
+  }
+  for (const m of withDigits.matchAll(
+    /(\d+)\s+(requests?|reviewers?|minutes?|hours?|days?)/g,
+  )) {
+    const unit = m[2].replace(/s$/, "");
+    if (!facts.counts[unit]) facts.counts[unit] = new Set();
+    facts.counts[unit].add(m[1]);
+  }
+  return facts;
+}
+
+// True when both sets have values and share nothing (they disagree)
+function disagree(setA, setB) {
+  if (!setA || !setB || setA.size === 0 || setB.size === 0) return false;
+  for (const v of setA) {
+    if (setB.has(v)) return false;
+  }
+  return true;
+}
+
+function listOf(set) {
+  return Array.from(set).join(", ");
+}
+
+// Compare two chunks and explain what disagrees
+function compareFacts(a, b) {
+  const reasons = [];
+  if (disagree(a.days, b.days)) {
+    reasons.push(`Different day: ${listOf(a.days)} vs ${listOf(b.days)}`);
+  }
+  if (disagree(a.tools, b.tools)) {
+    reasons.push(`Different tool: ${listOf(a.tools)} vs ${listOf(b.tools)}`);
+  }
+  if (disagree(a.node, b.node)) {
+    reasons.push(
+      `Different Node.js version: ${listOf(a.node)} vs ${listOf(b.node)}`,
+    );
+  }
+  if (disagree(a.version, b.version)) {
+    reasons.push(
+      `Different version number: ${listOf(a.version)} vs ${listOf(b.version)}`,
+    );
+  }
+  for (const unit of Object.keys(a.counts)) {
+    if (b.counts[unit] && disagree(a.counts[unit], b.counts[unit])) {
+      reasons.push(
+        `Different number of ${unit}s: ${listOf(a.counts[unit])} vs ${listOf(b.counts[unit])}`,
+      );
+    }
+  }
+  return reasons;
+}
+
+// Look for signs that a page is out of date
+function findOutdatedReasons(text, lastEdited) {
+  const reasons = new Set();
+  const currentYear = new Date().getFullYear();
+
+  for (const m of text.matchAll(/\b(?:19|20)\d{2}\b/g)) {
+    const year = Number(m[0]);
+    if (year <= currentYear - 2) {
+      reasons.add(`Mentions the year ${year}`);
+    }
+  }
+  for (const m of text.toLowerCase().matchAll(/node\.?js\s*v?(\d+)/g)) {
+    if (Number(m[1]) < 20) {
+      reasons.add(`Recommends an old Node.js version (${m[1]})`);
+    }
+  }
+  if (/deprecated|obsolete|legacy/i.test(text)) {
+    reasons.add("Uses words like deprecated / obsolete / legacy");
+  }
+  if (lastEdited) {
+    const days =
+      (Date.now() - new Date(lastEdited).getTime()) / (1000 * 60 * 60 * 24);
+    if (days > 365) {
+      reasons.add(`Not edited for ${Math.floor(days)} days`);
+    }
+  }
+  return Array.from(reasons);
+}
+
+// ---------- Old Hello World function (kept) ----------
+resolver.define("getText", (req) => {
+  console.log(req);
+  return "Hello, world!";
+});
+
+// ---------- Returns just the chunks ----------
+resolver.define("getPages", async (req) => {
+  return loadSpaceChunks(req);
+});
+
+// ---------- Returns outdated pages + possible conflicts ----------
+resolver.define("getFindings", async (req) => {
+  const loaded = await loadSpaceChunks(req);
+  if (loaded.error) {
+    return loaded;
+  }
+  const chunks = loaded.chunks;
+
+  // 1) Outdated: look at the full text of each page
+  const pages = {};
+  for (const c of chunks) {
+    if (!pages[c.pageId]) {
+      pages[c.pageId] = {
+        title: c.title,
+        url: c.url,
+        lastEdited: c.lastEdited,
+        text: "",
+      };
+    }
+    pages[c.pageId].text += " " + c.text;
+  }
+
+  const outdated = [];
+  for (const id of Object.keys(pages)) {
+    const reasons = findOutdatedReasons(pages[id].text, pages[id].lastEdited);
+    if (reasons.length > 0) {
+      outdated.push({
+        title: pages[id].title,
+        url: pages[id].url,
+        reasons,
+        quote: shorten(pages[id].text.trim()),
+      });
+    }
+  }
+
+  // 2) Conflicts: compare chunks from different pages that talk about the same topic
+  const prepared = chunks.map((c) => ({
+    chunk: c,
+    words: keywords(c.text),
+    facts: extractFacts(c.text),
+  }));
+
+  const conflictMap = {};
+  for (let i = 0; i < prepared.length; i++) {
+    for (let j = i + 1; j < prepared.length; j++) {
+      const a = prepared[i];
+      const b = prepared[j];
+      if (a.chunk.pageId === b.chunk.pageId) continue;
+
+      let shared = 0;
+      for (const w of a.words) {
+        if (b.words.has(w)) shared++;
+      }
+      if (shared < 3) continue;
+
+      const reasons = compareFacts(a.facts, b.facts);
+      if (reasons.length === 0) continue;
+
+      const key = a.chunk.pageId + "|" + b.chunk.pageId;
+      if (!conflictMap[key]) {
+        conflictMap[key] = {
+          titleA: a.chunk.title,
+          urlA: a.chunk.url,
+          quoteA: shorten(a.chunk.text),
+          titleB: b.chunk.title,
+          urlB: b.chunk.url,
+          quoteB: shorten(b.chunk.text),
+          reasons: [],
+        };
+      }
+      reasons.forEach((r) => {
+        if (!conflictMap[key].reasons.includes(r)) {
+          conflictMap[key].reasons.push(r);
+        }
+      });
+    }
+  }
+
+  return {
+    spaceName: loaded.spaceName,
+    pageCount: loaded.pageCount,
+    chunkCount: chunks.length,
+    outdated,
+    conflicts: Object.values(conflictMap),
+  };
 });
 
 export const handler = resolver.getDefinitions();
