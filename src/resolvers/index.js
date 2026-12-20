@@ -424,5 +424,93 @@ resolver.define("getFindings", async (req) => {
     conflicts: Object.values(conflictMap),
   };
 });
+// ---------- Create a Jira ticket from a finding ----------
+resolver.define("createTicket", async (req) => {
+  const { summary, description } = req.payload || {};
+  const jsonHeaders = { Accept: "application/json" };
 
+  // Step A: find a Jira project (prefer one named ContextGuard)
+  let projRes = await api
+    .asUser()
+    .requestJira(
+      route`/rest/api/3/project/search?query=ContextGuard&maxResults=10`,
+      {
+        headers: jsonHeaders,
+      },
+    );
+  if (!projRes.ok) {
+    console.log("Project search error:", projRes.status, await projRes.text());
+    return {
+      error: `Could not read Jira projects (status ${projRes.status}). The app may not be installed on Jira yet.`,
+    };
+  }
+  let projData = await projRes.json();
+
+  if (!projData.values || projData.values.length === 0) {
+    projRes = await api
+      .asUser()
+      .requestJira(route`/rest/api/3/project/search?maxResults=50`, {
+        headers: jsonHeaders,
+      });
+    projData = await projRes.json();
+  }
+  if (!projData.values || projData.values.length === 0) {
+    return { error: "No Jira project found. Create a project in Jira first." };
+  }
+  const project = projData.values[0];
+
+  // Step B: pick an issue type (Task if it exists)
+  const detailRes = await api
+    .asUser()
+    .requestJira(route`/rest/api/3/project/${project.key}`, {
+      headers: jsonHeaders,
+    });
+  const detail = await detailRes.json();
+  const types = (detail.issueTypes || []).filter((t) => !t.subtask);
+  const issueType = types.find((t) => t.name === "Task") || types[0];
+  if (!issueType) {
+    return { error: "Could not find an issue type in the Jira project." };
+  }
+
+  // Step C: create the ticket
+  const body = {
+    fields: {
+      project: { key: project.key },
+      issuetype: { id: issueType.id },
+      summary: String(summary || "ContextGuard finding").slice(0, 250),
+      description: {
+        type: "doc",
+        version: 1,
+        content: String(description || "")
+          .split("\n")
+          .filter((line) => line.trim().length > 0)
+          .map((line) => ({
+            type: "paragraph",
+            content: [{ type: "text", text: line }],
+          })),
+      },
+    },
+  };
+
+  const createRes = await api.asUser().requestJira(route`/rest/api/3/issue`, {
+    method: "POST",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+  if (!createRes.ok) {
+    const text = await createRes.text();
+    console.log("Create issue error:", createRes.status, text);
+    return { error: `Jira refused the ticket (status ${createRes.status}).` };
+  }
+
+  const created = await createRes.json();
+  let url = "";
+  try {
+    url = new URL(created.self).origin + "/browse/" + created.key;
+  } catch (e) {
+    url = "";
+  }
+  return { key: created.key, url };
+});
 export const handler = resolver.getDefinitions();

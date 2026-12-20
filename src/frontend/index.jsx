@@ -6,9 +6,45 @@ import ForgeReconciler, {
   Link,
   Stack,
   Spinner,
+  Button,
   SectionMessage,
 } from "@forge/react";
 import { invoke } from "@forge/bridge";
+
+const TicketButton = ({ summary, description }) => {
+  const [state, setState] = useState({ status: "idle" });
+
+  const create = async () => {
+    setState({ status: "loading" });
+    try {
+      const res = await invoke("createTicket", { summary, description });
+      if (res.error) {
+        setState({ status: "error", message: res.error });
+      } else {
+        setState({ status: "done", key: res.key, url: res.url });
+      }
+    } catch (e) {
+      setState({ status: "error", message: String(e) });
+    }
+  };
+
+  if (state.status === "done") {
+    return <Link href={state.url}>{`Ticket created: ${state.key}`}</Link>;
+  }
+
+  return (
+    <Stack space="space.050">
+      <Button
+        appearance="primary"
+        onClick={create}
+        isDisabled={state.status === "loading"}
+      >
+        {state.status === "loading" ? "Creating..." : "Create Jira ticket"}
+      </Button>
+      {state.status === "error" && <Text>{state.message}</Text>}
+    </Stack>
+  );
+};
 
 const App = () => {
   const [result, setResult] = useState(null);
@@ -40,12 +76,24 @@ const App = () => {
     );
   }
 
+  const score = Math.max(
+    0,
+    100 - result.conflicts.length * 20 - result.outdated.length * 10,
+  );
+
   return (
     <Stack space="space.200">
       <Heading size="large">ContextGuard AI</Heading>
-      <Text>
-        {`Analyzed ${result.pageCount} pages (${result.chunkCount} chunks) in the space "${result.spaceName}". Found ${result.conflicts.length} possible conflicts and ${result.outdated.length} possibly outdated pages.`}
-      </Text>
+      <Text>Turn scattered knowledge into trusted decisions.</Text>
+
+      <SectionMessage
+        appearance={score >= 80 ? "success" : score >= 50 ? "warning" : "error"}
+        title={`Knowledge health: ${score}/100`}
+      >
+        <Text>
+          {`Space "${result.spaceName}": ${result.pageCount} pages analyzed (${result.chunkCount} chunks). ${result.conflicts.length} possible conflicts, ${result.outdated.length} possibly outdated pages.`}
+        </Text>
+      </SectionMessage>
 
       <Heading size="medium">Possible conflicts</Heading>
       {result.conflicts.length === 0 && (
@@ -74,6 +122,10 @@ const App = () => {
               {`“${c.quoteB}”`}
             </Text>
             <Link href={c.urlB}>{`Open ${c.titleB}`}</Link>
+            <TicketButton
+              summary={`Docs conflict: ${c.titleA} vs ${c.titleB}`}
+              description={`ContextGuard AI found conflicting information.\nWhy flagged: ${c.reasons.join("; ")}\n${c.titleA}: ${c.quoteA}\n${c.urlA}\n${c.titleB}: ${c.quoteB}\n${c.urlB}`}
+            />
           </Stack>
         </SectionMessage>
       ))}
@@ -93,6 +145,10 @@ const App = () => {
             </Text>
             <Text>{`“${o.quote}”`}</Text>
             <Link href={o.url}>{`Open ${o.title}`}</Link>
+            <TicketButton
+              summary={`Outdated page: ${o.title}`}
+              description={`ContextGuard AI flagged this page as possibly outdated.\nWhy flagged: ${o.reasons.join("; ")}\n${o.quote}\n${o.url}`}
+            />
           </Stack>
         </SectionMessage>
       ))}
