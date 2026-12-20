@@ -513,4 +513,208 @@ resolver.define("createTicket", async (req) => {
   }
   return { key: created.key, url };
 });
+// =====================================================================
+//  RAG: ask a question, answer from the docs, with warnings
+// =====================================================================
+
+const QUESTION_WORDS = new Set([
+  "what",
+  "which",
+  "who",
+  "whom",
+  "whose",
+  "when",
+  "where",
+  "why",
+  "how",
+  "does",
+  "did",
+  "are",
+  "was",
+  "the",
+  "and",
+  "for",
+  "can",
+  "our",
+  "you",
+  "your",
+  "any",
+  "get",
+  "use",
+  "should",
+  "would",
+  "could",
+  "many",
+  "much",
+  "need",
+  "needs",
+  "tell",
+  "about",
+  "there",
+  "have",
+  "has",
+  "with",
+  "this",
+  "that",
+  "from",
+  "per",
+  "its",
+  "not",
+  "but",
+  "all",
+]);
+
+// Break text into topic words (cut to 6 letters so "request" matches "requests")
+function tokenize(text) {
+  const words = text.toLowerCase().match(/[a-z0-9]{3,}/g) || [];
+  return words
+    .filter((w) => !QUESTION_WORDS.has(w) && !STOPWORDS.has(w))
+    .map((w) => (w.length > 6 ? w.slice(0, 6) : w));
+}
+
+// Pick the sentence that best matches the question
+function bestSentence(text, qTokens) {
+  const all = text.split(/(?<=[.?!])\s+/).filter((s) => s.trim().length > 0);
+  const statements = all.filter((s) => !s.trim().endsWith("?"));
+  const sentences = statements.length > 0 ? statements : all;
+
+  let best = sentences[0] || text;
+  let bestScore = -1;
+  for (const s of sentences) {
+    const toks = new Set(tokenize(s));
+    let score = 0;
+    qTokens.forEach((t) => {
+      if (toks.has(t)) score++;
+    });
+    if (score > bestScore) {
+      best = s;
+      bestScore = score;
+    }
+  }
+  return best.trim().replace(/^A:\s*/, "");
+}
+
+resolver.define("askQuestion", async (req) => {
+  const question = String((req.payload && req.payload.question) || "").trim();
+  if (!question) {
+    return { error: "Please type a question first." };
+  }
+
+  const loaded = await loadSpaceChunks(req);
+  if (loaded.error) {
+    return loaded;
+  }
+  const chunks = loaded.chunks;
+
+  const qTokens = Array.from(new Set(tokenize(question)));
+  if (qTokens.length === 0) {
+    return { error: "Please ask a more specific question." };
+  }
+
+  // ---- RETRIEVE: rank every chunk against the question ----
+  const chunkTokens = chunks.map((c) => tokenize(c.text + " " + c.title));
+  const df = {};
+  chunkTokens.forEach((tokens) => {
+    new Set(tokens).forEach((t) => {
+      df[t] = (df[t] || 0) + 1;
+    });
+  });
+  const N = chunks.length;
+
+  const scored = chunks
+    .map((c, i) => {
+      const tokens = chunkTokens[i];
+      let score = 0;
+      for (const t of qTokens) {
+        const tf = tokens.filter((x) => x === t).length;
+        if (tf > 0) {
+          const idf = Math.log(1 + (N - df[t] + 0.5) / (df[t] + 0.5));
+          score += (idf * (tf * 2.2)) / (tf + 1.2);
+        }
+      }
+      return { chunk: c, score };
+    })
+    .filter((s) => s.score > 0)
+    .sort((a, b) => b.score - a.score);
+
+  if (scored.length === 0 || scored[0].score < 0.8) {
+    return { question, notFound: true };
+  }
+
+  // keep the best chunk from up to 3 different pages
+  const seen = new Set();
+  const picked = [];
+  for (const s of scored) {
+    if (seen.has(s.chunk.pageId)) continue;
+    if (s.score < scored[0].score * 0.4) break;
+    seen.add(s.chunk.pageId);
+    picked.push(s);
+    if (picked.length === 3) break;
+  }
+
+  // full page text, used for the outdated check
+  const pages = {};
+  for (const c of chunks) {
+    if (!pages[c.pageId])
+      pages[c.pageId] = { text: "", lastEdited: c.lastEdited };
+    pages[c.pageId].text += " " + c.text;
+  }
+
+  // ---- GROUND: build sources with the exact sentence ----
+  const facts = picked.map((p) => extractFacts(p.chunk.text));
+  const sources = picked.map((p) => {
+    const page = pages[p.chunk.pageId];
+    return {
+      title: p.chunk.title,
+      url: p.chunk.url,
+      sentence: bestSentence(p.chunk.text, qTokens),
+      quote: shorten(p.chunk.text, 220),
+      outdatedReasons: findOutdatedReasons(page.text, page.lastEdited),
+    };
+  });
+
+  // ---- VERIFY: do the sources disagree? are any outdated? ----
+  const warnings = [];
+  let conflictCount = 0;
+  for (let i = 0; i < sources.length; i++) {
+    for (let j = i + 1; j < sources.length; j++) {
+      const reasons = compareFacts(facts[i], facts[j]);
+      if (reasons.length > 0) {
+        conflictCount++;
+        warnings.push(
+          `${sources[i].title} and ${sources[j].title} disagree: ${reasons.join("; ")}`,
+        );
+      }
+    }
+  }
+  sources.forEach((s) => {
+    if (s.outdatedReasons.length > 0) {
+      warnings.push(
+        `${s.title} may be outdated: ${s.outdatedReasons.join("; ")}`,
+      );
+    }
+  });
+
+  // ---- ANSWER ----
+  const trusted = sources.filter((s) => s.outdatedReasons.length === 0);
+  let answer;
+  let note = "";
+  if (conflictCount > 0 && trusted.length >= 2) {
+    answer =
+      "Your documents give different answers, so there is no single trustworthy answer. Check the sources below.";
+  } else if (trusted.length > 0) {
+    answer = trusted[0].sentence;
+    if (trusted.length < sources.length) {
+      note = `Answer taken from ${trusted[0].title}. Other sources look outdated, so they were not trusted.`;
+    }
+  } else {
+    answer = sources[0].sentence;
+    note = "Every matching source looks outdated, so please double-check this.";
+  }
+
+  const confidence =
+    conflictCount > 0 ? "low" : warnings.length > 0 ? "medium" : "high";
+
+  return { question, answer, note, confidence, warnings, sources };
+});
 export const handler = resolver.getDefinitions();

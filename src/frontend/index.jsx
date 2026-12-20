@@ -7,6 +7,7 @@ import ForgeReconciler, {
   Stack,
   Spinner,
   Button,
+  Textfield,
   SectionMessage,
 } from "@forge/react";
 import { invoke } from "@forge/bridge";
@@ -42,6 +43,96 @@ const TicketButton = ({ summary, description }) => {
         {state.status === "loading" ? "Creating..." : "Create Jira ticket"}
       </Button>
       {state.status === "error" && <Text>{state.message}</Text>}
+    </Stack>
+  );
+};
+
+const AskBox = () => {
+  const [question, setQuestion] = useState("");
+  const [state, setState] = useState({ status: "idle" });
+
+  const ask = async () => {
+    setState({ status: "loading" });
+    try {
+      const res = await invoke("askQuestion", { question });
+      setState({ status: "done", res });
+    } catch (e) {
+      setState({ status: "done", res: { error: String(e) } });
+    }
+  };
+
+  const res = state.status === "done" ? state.res : null;
+
+  return (
+    <Stack space="space.100">
+      <Heading size="medium">Ask ContextGuard</Heading>
+      <Text>
+        Ask a question. The answer comes only from your documents, with sources
+        and warnings.
+      </Text>
+      <Textfield
+        placeholder="For example: How many API requests can I make per minute?"
+        onChange={(e) => setQuestion(e.target.value)}
+      />
+      <Button
+        appearance="primary"
+        onClick={ask}
+        isDisabled={state.status === "loading"}
+      >
+        {state.status === "loading" ? "Searching..." : "Ask"}
+      </Button>
+
+      {res && res.error && (
+        <SectionMessage appearance="error" title="Something went wrong">
+          <Text>{res.error}</Text>
+        </SectionMessage>
+      )}
+
+      {res && res.notFound && (
+        <SectionMessage appearance="warning" title="Not found in your docs">
+          <Text>
+            I couldn't find this in the documents of this space, so I won't
+            guess. This may be a documentation gap.
+          </Text>
+        </SectionMessage>
+      )}
+
+      {res && res.answer && (
+        <Stack space="space.100">
+          <SectionMessage
+            appearance={
+              res.confidence === "high"
+                ? "success"
+                : res.confidence === "medium"
+                  ? "warning"
+                  : "error"
+            }
+            title={`Answer (confidence: ${res.confidence})`}
+          >
+            <Stack space="space.100">
+              <Text>{res.answer}</Text>
+              {res.note ? <Text>{res.note}</Text> : null}
+            </Stack>
+          </SectionMessage>
+
+          {res.warnings.map((w, i) => (
+            <SectionMessage key={i} appearance="warning" title="Warning">
+              <Text>{w}</Text>
+            </SectionMessage>
+          ))}
+
+          <Heading size="small">Sources</Heading>
+          {res.sources.map((s, i) => (
+            <Stack key={i} space="space.050">
+              <Text>
+                <Strong>{s.title}: </Strong>
+                {`“${s.sentence}”`}
+              </Text>
+              <Link href={s.url}>{`Open ${s.title}`}</Link>
+            </Stack>
+          ))}
+        </Stack>
+      )}
     </Stack>
   );
 };
@@ -94,6 +185,8 @@ const App = () => {
           {`Space "${result.spaceName}": ${result.pageCount} pages analyzed (${result.chunkCount} chunks). ${result.conflicts.length} possible conflicts, ${result.outdated.length} possibly outdated pages.`}
         </Text>
       </SectionMessage>
+
+      <AskBox />
 
       <Heading size="medium">Possible conflicts</Heading>
       {result.conflicts.length === 0 && (
