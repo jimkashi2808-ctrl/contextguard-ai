@@ -19,6 +19,10 @@ permissions:
     - read:space:confluence
     - read:jira-work
     - write:jira-work
+  external:
+    fetch:
+      backend:
+        - generativelanguage.googleapis.com
 app:
   runtime:
     name: nodejs26.x

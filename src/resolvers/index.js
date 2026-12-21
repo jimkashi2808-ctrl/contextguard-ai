@@ -1,5 +1,5 @@
 import Resolver from "@forge/resolver";
-import api, { route } from "@forge/api";
+import api, { route, fetch } from "@forge/api";
 
 const resolver = new Resolver();
 
@@ -338,6 +338,23 @@ resolver.define("getPages", async (req) => {
   return loadSpaceChunks(req);
 });
 
+// ---------- Returns the list of pages (for the dashboard table) ----------
+resolver.define("getPageList", async (req) => {
+  const loaded = await loadSpaceChunks(req);
+  if (loaded.error) {
+    return { error: loaded.error, pages: [] };
+  }
+  const seen = {};
+  const list = [];
+  for (const c of loaded.chunks) {
+    if (!seen[c.pageId]) {
+      seen[c.pageId] = true;
+      list.push({ title: c.title, url: c.url, lastEdited: c.lastEdited });
+    }
+  }
+  return { pages: list };
+});
+
 // ---------- Returns outdated pages + possible conflicts ----------
 resolver.define("getFindings", async (req) => {
   const loaded = await loadSpaceChunks(req);
@@ -593,7 +610,134 @@ function bestSentence(text, qTokens) {
   }
   return best.trim().replace(/^A:\s*/, "");
 }
+// ---------- AI layer: ask Gemini to write a grounded explanation ----------
+async function callGemini(prompt) {
+  const key = process.env.GEMINI_API_KEY;
+  if (!key) {
+    return { error: "No GEMINI_API_KEY is set." };
+  }
+  const model = process.env.GEMINI_MODEL || "gemini-2.5-flash-lite";
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
 
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+    body: JSON.stringify({
+      contents: [{ parts: [{ text: prompt }] }],
+      generationConfig: { temperature: 0.2, maxOutputTokens: 500 },
+    }),
+  });
+
+  if (!response.ok) {
+    console.log("Gemini error:", response.status, await response.text());
+    return { error: `Gemini returned status ${response.status}` };
+  }
+
+  const data = await response.json();
+  const parts =
+    data.candidates &&
+    data.candidates[0] &&
+    data.candidates[0].content &&
+    data.candidates[0].content.parts;
+  const text = parts ? parts.map((p) => p.text || "").join("") : "";
+  return text
+    ? { text: text.trim() }
+    : { error: "Gemini returned an empty answer." };
+}
+``;
+
+// ---------- AI layer v2: finds a working Gemini model automatically ----------
+let cachedGeminiModel = null;
+
+async function listGeminiModels(key) {
+  const res = await fetch(
+    "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200",
+    { headers: { "x-goog-api-key": key } },
+  );
+  if (!res.ok) {
+    console.log("List models error:", res.status, await res.text());
+    return [];
+  }
+  const data = await res.json();
+  const names = (data.models || [])
+    .filter((m) =>
+      (m.supportedGenerationMethods || []).includes("generateContent"),
+    )
+    .map((m) => m.name.replace("models/", ""))
+    .filter(
+      (n) =>
+        /flash/.test(n) &&
+        !/(image|tts|audio|live|transcribe|robotics|computer|embed|thinking|exp)/.test(
+          n,
+        ),
+    );
+  const stable = names
+    .filter((n) => !/preview/.test(n))
+    .sort()
+    .reverse();
+  const preview = names
+    .filter((n) => /preview/.test(n))
+    .sort()
+    .reverse();
+  return [...stable, ...preview];
+}
+
+async function callGeminiAuto(prompt) {
+  const key = process.env.GEMINI_API_KEY;
+  if (!key) {
+    return { error: "No GEMINI_API_KEY is set." };
+  }
+
+  let candidates;
+  if (process.env.GEMINI_MODEL) {
+    candidates = [process.env.GEMINI_MODEL];
+  } else if (cachedGeminiModel) {
+    candidates = [cachedGeminiModel];
+  } else {
+    candidates = (await listGeminiModels(key)).slice(0, 4);
+  }
+  if (candidates.length === 0) {
+    return { error: "No usable Gemini model found for this key." };
+  }
+
+  let lastError = "";
+  for (const model of candidates) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: { temperature: 0.2, maxOutputTokens: 600 },
+      }),
+    });
+
+    if (!response.ok) {
+      console.log(
+        "Gemini error:",
+        model,
+        response.status,
+        await response.text(),
+      );
+      lastError = `${model} returned status ${response.status}`;
+      continue;
+    }
+
+    const data = await response.json();
+    const parts =
+      data.candidates &&
+      data.candidates[0] &&
+      data.candidates[0].content &&
+      data.candidates[0].content.parts;
+    const text = parts ? parts.map((p) => p.text || "").join("") : "";
+    if (text) {
+      cachedGeminiModel = model;
+      return { text: text.trim() };
+    }
+    lastError = `${model} gave an empty answer`;
+  }
+  return { error: `Gemini failed (${lastError})` };
+}
 resolver.define("askQuestion", async (req) => {
   const question = String((req.payload && req.payload.question) || "").trim();
   if (!question) {
@@ -714,7 +858,49 @@ resolver.define("askQuestion", async (req) => {
 
   const confidence =
     conflictCount > 0 ? "low" : warnings.length > 0 ? "medium" : "high";
+  // ---- AI LAYER: Gemini writes a short explanation, using ONLY the sources ----
+  let aiAnswer = "";
+  let aiError = "";
+  try {
+    const sourceText = sources
+      .map(
+        (s, i) =>
+          `[${i + 1}] ${s.title}: ${s.quote}` +
+          (s.outdatedReasons.length > 0
+            ? ` (WARNING: this page may be outdated: ${s.outdatedReasons.join("; ")})`
+            : ""),
+      )
+      .join("\n");
 
-  return { question, answer, note, confidence, warnings, sources };
+    const prompt =
+      "You are ContextGuard, an assistant that answers questions strictly from company documentation.\n" +
+      "Rules: use ONLY the sources below. Do not use outside knowledge. " +
+      "If the sources disagree, say clearly that they disagree and name the pages. " +
+      "If a source is marked as possibly outdated, prefer the other source and say why. " +
+      "If the sources do not contain the answer, say so. " +
+      "Mention page titles in your answer. Maximum 3 sentences.\n\n" +
+      `Question: ${question}\n\nSources:\n${sourceText}`;
+
+    const ai = await callGeminiAuto(prompt);
+    if (ai.text) {
+      aiAnswer = ai.text;
+    } else {
+      aiError = ai.error || "AI layer returned nothing.";
+    }
+  } catch (e) {
+    console.log("AI layer failed:", String(e));
+    aiError = "AI layer unavailable (the rule-based answer is shown instead).";
+  }
+
+  return {
+    question,
+    answer,
+    note,
+    confidence,
+    warnings,
+    sources,
+    aiAnswer,
+    aiError,
+  };
 });
 export const handler = resolver.getDefinitions();

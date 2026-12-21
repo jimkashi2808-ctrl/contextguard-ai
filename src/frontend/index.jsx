@@ -5,10 +5,18 @@ import ForgeReconciler, {
   Strong,
   Link,
   Stack,
+  Inline,
   Spinner,
   Button,
   Textfield,
   SectionMessage,
+  Lozenge,
+  Tabs,
+  TabList,
+  Tab,
+  TabPanel,
+  DonutChart,
+  DynamicTable,
 } from "@forge/react";
 import { invoke } from "@forge/bridge";
 
@@ -112,6 +120,10 @@ const AskBox = () => {
             <Stack space="space.100">
               <Text>{res.answer}</Text>
               {res.note ? <Text>{res.note}</Text> : null}
+              {res.aiAnswer ? (
+                <Text>{`AI explanation: ${res.aiAnswer}`}</Text>
+              ) : null}
+              {res.aiError ? <Text>{`(AI layer: ${res.aiError})`}</Text> : null}
             </Stack>
           </SectionMessage>
 
@@ -141,8 +153,10 @@ const App = () => {
   const [result, setResult] = useState(null);
 
   useEffect(() => {
-    invoke("getFindings")
-      .then(setResult)
+    Promise.all([invoke("getFindings"), invoke("getPageList")])
+      .then(([findings, list]) =>
+        setResult({ ...findings, pages: (list && list.pages) || [] }),
+      )
       .catch((err) => setResult({ error: String(err) }));
   }, []);
 
@@ -167,84 +181,189 @@ const App = () => {
     );
   }
 
+  // ----- numbers for the overview -----
   const score = Math.max(
     0,
     100 - result.conflicts.length * 20 - result.outdated.length * 10,
   );
+  const pages = result.pages || [];
+
+  const conflictTitles = new Set();
+  result.conflicts.forEach((c) => {
+    conflictTitles.add(c.titleA);
+    conflictTitles.add(c.titleB);
+  });
+  const outdatedTitles = new Set(result.outdated.map((o) => o.title));
+  const healthyCount = pages.filter(
+    (p) => !conflictTitles.has(p.title) && !outdatedTitles.has(p.title),
+  ).length;
+
+  const chartData = [
+    ["conflict", "Pages with conflicts", conflictTitles.size],
+    ["outdated", "Possibly outdated pages", outdatedTitles.size],
+    ["healthy", "Healthy pages", healthyCount],
+  ].filter((row) => row[2] > 0);
+
+  const tableHead = {
+    cells: [
+      { key: "page", content: "Page" },
+      { key: "edited", content: "Last edited" },
+      { key: "status", content: "Status" },
+    ],
+  };
+
+  const tableRows = pages.map((p, i) => {
+    const isConflict = conflictTitles.has(p.title);
+    const isOutdated = outdatedTitles.has(p.title);
+    return {
+      key: `row-${i}`,
+      cells: [
+        { key: "page", content: <Link href={p.url}>{p.title}</Link> },
+        {
+          key: "edited",
+          content: p.lastEdited
+            ? new Date(p.lastEdited).toLocaleDateString()
+            : "unknown",
+        },
+        {
+          key: "status",
+          content: (
+            <Inline space="space.100">
+              {isConflict && (
+                <Lozenge appearance="removed" isBold>
+                  Conflict
+                </Lozenge>
+              )}
+              {isOutdated && (
+                <Lozenge appearance="moved" isBold>
+                  Outdated
+                </Lozenge>
+              )}
+              {!isConflict && !isOutdated && (
+                <Lozenge appearance="success" isBold>
+                  Healthy
+                </Lozenge>
+              )}
+            </Inline>
+          ),
+        },
+      ],
+    };
+  });
 
   return (
     <Stack space="space.200">
       <Heading size="large">ContextGuard AI</Heading>
       <Text>Turn scattered knowledge into trusted decisions.</Text>
 
-      <SectionMessage
-        appearance={score >= 80 ? "success" : score >= 50 ? "warning" : "error"}
-        title={`Knowledge health: ${score}/100`}
-      >
-        <Text>
-          {`Space "${result.spaceName}": ${result.pageCount} pages analyzed (${result.chunkCount} chunks). ${result.conflicts.length} possible conflicts, ${result.outdated.length} possibly outdated pages.`}
-        </Text>
-      </SectionMessage>
+      <Tabs id="contextguard-tabs">
+        <TabList>
+          <Tab>Overview</Tab>
+          <Tab>Ask</Tab>
+          <Tab>{`Conflicts (${result.conflicts.length})`}</Tab>
+          <Tab>{`Outdated (${result.outdated.length})`}</Tab>
+        </TabList>
 
-      <AskBox />
+        <TabPanel>
+          <Stack space="space.200">
+            <SectionMessage
+              appearance={
+                score >= 80 ? "success" : score >= 50 ? "warning" : "error"
+              }
+              title={`Knowledge health: ${score}/100`}
+            >
+              <Text>
+                {`Space "${result.spaceName}": ${result.pageCount} pages analyzed (${result.chunkCount} chunks). ${result.conflicts.length} possible conflicts, ${result.outdated.length} possibly outdated pages.`}
+              </Text>
+            </SectionMessage>
 
-      <Heading size="medium">Possible conflicts</Heading>
-      {result.conflicts.length === 0 && (
-        <SectionMessage appearance="success" title="No conflicts found">
-          <Text>The pages in this space agree with each other.</Text>
-        </SectionMessage>
-      )}
-      {result.conflicts.map((c, i) => (
-        <SectionMessage
-          key={i}
-          appearance="error"
-          title={`${c.titleA} vs ${c.titleB}`}
-        >
-          <Stack space="space.100">
-            <Text>
-              <Strong>Why flagged: </Strong>
-              {c.reasons.join("; ")}
-            </Text>
-            <Text>
-              <Strong>{c.titleA}: </Strong>
-              {`“${c.quoteA}”`}
-            </Text>
-            <Link href={c.urlA}>{`Open ${c.titleA}`}</Link>
-            <Text>
-              <Strong>{c.titleB}: </Strong>
-              {`“${c.quoteB}”`}
-            </Text>
-            <Link href={c.urlB}>{`Open ${c.titleB}`}</Link>
-            <TicketButton
-              summary={`Docs conflict: ${c.titleA} vs ${c.titleB}`}
-              description={`ContextGuard AI found conflicting information.\nWhy flagged: ${c.reasons.join("; ")}\n${c.titleA}: ${c.quoteA}\n${c.urlA}\n${c.titleB}: ${c.quoteB}\n${c.urlB}`}
-            />
+            {chartData.length > 0 && (
+              <DonutChart
+                data={chartData}
+                colorAccessor={0}
+                labelAccessor={1}
+                valueAccessor={2}
+                title="Pages by status"
+                subtitle="How trustworthy is this space?"
+              />
+            )}
+
+            <Heading size="medium">All pages</Heading>
+            <DynamicTable head={tableHead} rows={tableRows} />
           </Stack>
-        </SectionMessage>
-      ))}
+        </TabPanel>
 
-      <Heading size="medium">Possibly outdated pages</Heading>
-      {result.outdated.length === 0 && (
-        <SectionMessage appearance="success" title="Nothing looks outdated">
-          <Text>No signs of old information were found.</Text>
-        </SectionMessage>
-      )}
-      {result.outdated.map((o, i) => (
-        <SectionMessage key={i} appearance="warning" title={o.title}>
-          <Stack space="space.100">
-            <Text>
-              <Strong>Why flagged: </Strong>
-              {o.reasons.join("; ")}
-            </Text>
-            <Text>{`“${o.quote}”`}</Text>
-            <Link href={o.url}>{`Open ${o.title}`}</Link>
-            <TicketButton
-              summary={`Outdated page: ${o.title}`}
-              description={`ContextGuard AI flagged this page as possibly outdated.\nWhy flagged: ${o.reasons.join("; ")}\n${o.quote}\n${o.url}`}
-            />
+        <TabPanel>
+          <AskBox />
+        </TabPanel>
+
+        <TabPanel>
+          <Stack space="space.200">
+            {result.conflicts.length === 0 && (
+              <SectionMessage appearance="success" title="No conflicts found">
+                <Text>The pages in this space agree with each other.</Text>
+              </SectionMessage>
+            )}
+            {result.conflicts.map((c, i) => (
+              <SectionMessage
+                key={i}
+                appearance="error"
+                title={`${c.titleA} vs ${c.titleB}`}
+              >
+                <Stack space="space.100">
+                  <Text>
+                    <Strong>Why flagged: </Strong>
+                    {c.reasons.join("; ")}
+                  </Text>
+                  <Text>
+                    <Strong>{c.titleA}: </Strong>
+                    {`“${c.quoteA}”`}
+                  </Text>
+                  <Link href={c.urlA}>{`Open ${c.titleA}`}</Link>
+                  <Text>
+                    <Strong>{c.titleB}: </Strong>
+                    {`“${c.quoteB}”`}
+                  </Text>
+                  <Link href={c.urlB}>{`Open ${c.titleB}`}</Link>
+                  <TicketButton
+                    summary={`Docs conflict: ${c.titleA} vs ${c.titleB}`}
+                    description={`ContextGuard AI found conflicting information.\nWhy flagged: ${c.reasons.join("; ")}\n${c.titleA}: ${c.quoteA}\n${c.urlA}\n${c.titleB}: ${c.quoteB}\n${c.urlB}`}
+                  />
+                </Stack>
+              </SectionMessage>
+            ))}
           </Stack>
-        </SectionMessage>
-      ))}
+        </TabPanel>
+
+        <TabPanel>
+          <Stack space="space.200">
+            {result.outdated.length === 0 && (
+              <SectionMessage
+                appearance="success"
+                title="Nothing looks outdated"
+              >
+                <Text>No signs of old information were found.</Text>
+              </SectionMessage>
+            )}
+            {result.outdated.map((o, i) => (
+              <SectionMessage key={i} appearance="warning" title={o.title}>
+                <Stack space="space.100">
+                  <Text>
+                    <Strong>Why flagged: </Strong>
+                    {o.reasons.join("; ")}
+                  </Text>
+                  <Text>{`“${o.quote}”`}</Text>
+                  <Link href={o.url}>{`Open ${o.title}`}</Link>
+                  <TicketButton
+                    summary={`Outdated page: ${o.title}`}
+                    description={`ContextGuard AI flagged this page as possibly outdated.\nWhy flagged: ${o.reasons.join("; ")}\n${o.quote}\n${o.url}`}
+                  />
+                </Stack>
+              </SectionMessage>
+            ))}
+          </Stack>
+        </TabPanel>
+      </Tabs>
     </Stack>
   );
 };
