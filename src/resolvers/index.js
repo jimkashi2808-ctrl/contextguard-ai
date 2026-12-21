@@ -1033,7 +1033,6 @@ resolver.define("askQuestion", async (req) => {
       "If the sources disagree, say clearly that they disagree and name the pages. " +
       "If a source is marked as possibly outdated, prefer the other source and say why. " +
       "If the sources do not contain the answer, say so. " +
-      "Mention page titles in your answer. Maximum 3 sentences.\n\n" +
       `Question: ${question}\n\nSources:\n${sourceText}`;
 
     const ai = await callGeminiAuto(prompt);
@@ -1057,5 +1056,46 @@ resolver.define("askQuestion", async (req) => {
     aiAnswer,
     aiError,
   };
+});
+// ---------- Suggest a fix for a finding (uses Gemini) ----------
+resolver.define("suggestFix", async (req) => {
+  const p = req.payload || {};
+  const cut = (t) => String(t || "").slice(0, 700);
+  let prompt;
+
+  if (p.kind === "outdated") {
+    prompt =
+      "You are ContextGuard, an assistant that helps keep company documentation accurate.\n" +
+      "A Confluence page may be outdated. Use ONLY the text below. Do not invent facts, numbers, versions or names. " +
+      "Where you do not know the current value, write a placeholder like [CURRENT VERSION] for the owner to fill in.\n\n" +
+      `Page: ${p.title}\nText: ${cut(p.quote)}\nWhy it was flagged: ${(p.reasons || []).join("; ")}\n\n` +
+      "Answer in exactly this format, short and in plain language:\n" +
+      "WHAT IS OUTDATED: one sentence.\n" +
+      "PROPOSED FIX: the rewritten sentence or paragraph.\n" +
+      "CHECK BEFORE PUBLISHING: one sentence on what a human must verify.";
+  } else {
+    prompt =
+      "You are ContextGuard, an assistant that helps keep company documentation accurate.\n" +
+      "Two Confluence pages contradict each other. Use ONLY the text below. Do not invent facts, numbers, versions or names. " +
+      "If you cannot tell which page is right, say a human must decide.\n\n" +
+      `Page A: ${p.titleA}${p.outdatedA ? " (flagged as possibly outdated)" : ""}\nText: ${cut(p.quoteA)}\n\n` +
+      `Page B: ${p.titleB}${p.outdatedB ? " (flagged as possibly outdated)" : ""}\nText: ${cut(p.quoteB)}\n\n` +
+      `Detected differences: ${(p.reasons || []).join("; ")}\n\n` +
+      "Answer in exactly this format, short and in plain language:\n" +
+      "LIKELY CORRECT: which page is more likely correct and why (or that a human must decide).\n" +
+      "PROPOSED FIX: the corrected sentence or paragraph for the page that should change, and the name of that page.\n" +
+      "CHECK BEFORE PUBLISHING: one sentence on what a human must verify.";
+  }
+
+  try {
+    const ai = await callGeminiAuto(prompt);
+    if (ai.text) {
+      return { text: ai.text };
+    }
+    return { error: ai.error || "The AI did not return a suggestion." };
+  } catch (e) {
+    console.log("suggestFix failed:", String(e));
+    return { error: "AI layer unavailable right now. Please try again." };
+  }
 });
 export const handler = resolver.getDefinitions();

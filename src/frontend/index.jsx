@@ -66,6 +66,50 @@ const TicketButton = ({ summary, description }) => {
   );
 };
 
+const FixButton = ({ payload }) => {
+  const [state, setState] = useState({ status: "idle" });
+
+  const run = async () => {
+    setState({ status: "loading" });
+    try {
+      const res = await invoke("suggestFix", payload);
+      if (res.error) {
+        setState({ status: "error", message: res.error });
+      } else {
+        setState({ status: "done", text: res.text });
+      }
+    } catch (e) {
+      setState({ status: "error", message: String(e) });
+    }
+  };
+
+  if (state.status === "done") {
+    return (
+      <SectionMessage
+        appearance="discovery"
+        title="Suggested fix (AI-generated, review before using)"
+      >
+        <Stack space="space.100">
+          {state.text
+            .split("\n")
+            .filter((line) => line.trim().length > 0)
+            .map((line, i) => (
+              <Text key={i}>{line}</Text>
+            ))}
+        </Stack>
+      </SectionMessage>
+    );
+  }
+
+  return (
+    <Stack space="space.050">
+      <Button onClick={run} isDisabled={state.status === "loading"}>
+        {state.status === "loading" ? "Thinking..." : "Suggest a fix"}
+      </Button>
+      {state.status === "error" && <Text>{state.message}</Text>}
+    </Stack>
+  );
+};
 const AskBox = () => {
   const [question, setQuestion] = useState("");
   const [state, setState] = useState({ status: "idle" });
@@ -336,6 +380,18 @@ const App = () => {
                     {`“${c.quoteB}”`}
                   </Text>
                   <Link href={c.urlB}>{`Open ${c.titleB}`}</Link>
+                  <FixButton
+                    payload={{
+                      kind: "conflict",
+                      titleA: c.titleA,
+                      quoteA: c.quoteA,
+                      titleB: c.titleB,
+                      quoteB: c.quoteB,
+                      reasons: c.reasons,
+                      outdatedA: outdatedTitles.has(c.titleA),
+                      outdatedB: outdatedTitles.has(c.titleB),
+                    }}
+                  />
                   <TicketButton
                     summary={`Docs conflict: ${c.titleA} vs ${c.titleB}`}
                     description={`ContextGuard AI found conflicting information.\nWhy flagged: ${c.reasons.join("; ")}\n${c.titleA}: ${c.quoteA}\n${c.urlA}\n${c.titleB}: ${c.quoteB}\n${c.urlB}`}
@@ -365,6 +421,14 @@ const App = () => {
                   </Text>
                   <Text>{`“${o.quote}”`}</Text>
                   <Link href={o.url}>{`Open ${o.title}`}</Link>
+                  <FixButton
+                    payload={{
+                      kind: "outdated",
+                      title: o.title,
+                      quote: o.quote,
+                      reasons: o.reasons,
+                    }}
+                  />
                   <TicketButton
                     summary={`Outdated page: ${o.title}`}
                     description={`ContextGuard AI flagged this page as possibly outdated.\nWhy flagged: ${o.reasons.join("; ")}\n${o.quote}\n${o.url}`}
