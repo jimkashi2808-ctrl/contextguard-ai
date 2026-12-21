@@ -110,6 +110,108 @@ const FixButton = ({ payload }) => {
     </Stack>
   );
 };
+const AiScan = ({ knownPairs, outdatedTitles }) => {
+  const [state, setState] = useState({ status: "idle" });
+
+  const run = async () => {
+    setState({ status: "loading" });
+    try {
+      const res = await invoke("aiConflictScan");
+      if (res.error) {
+        setState({ status: "error", message: res.error });
+      } else {
+        setState({ status: "done", res });
+      }
+    } catch (e) {
+      setState({ status: "error", message: String(e) });
+    }
+  };
+
+  const res = state.status === "done" ? state.res : null;
+  const fresh = res
+    ? res.findings.filter(
+        (f) => !knownPairs.includes([f.titleA, f.titleB].sort().join("|")),
+      )
+    : [];
+
+  return (
+    <Stack space="space.100">
+      <Heading size="medium">AI deep scan</Heading>
+      <Text>
+        Finds contradictions the rules can't see, such as policies that
+        disagree. Every finding must quote both pages, and the quotes are
+        checked against the real page text.
+      </Text>
+      <Button
+        appearance="primary"
+        onClick={run}
+        isDisabled={state.status === "loading"}
+      >
+        {state.status === "loading"
+          ? "Scanning with AI..."
+          : "Run AI deep scan"}
+      </Button>
+      {state.status === "error" && <Text>{state.message}</Text>}
+
+      {res && (
+        <Text>
+          {`Checked ${res.scanned} pages. ${res.findings.length} verified contradictions, ${fresh.length} new compared with the rule-based scan.${
+            res.dropped
+              ? ` ${res.dropped} AI claims were dropped because their quotes were not found in the pages.`
+              : ""
+          }`}
+        </Text>
+      )}
+
+      {fresh.map((f, i) => (
+        <SectionMessage
+          key={i}
+          appearance="error"
+          title={`${f.titleA} vs ${f.titleB}`}
+        >
+          <Stack space="space.100">
+            <Inline space="space.100">
+              <Lozenge appearance="new" isBold>
+                AI-detected
+              </Lozenge>
+              <Lozenge appearance="success">Quotes verified</Lozenge>
+            </Inline>
+            <Text>
+              <Strong>Why: </Strong>
+              {f.issue}
+            </Text>
+            <Text>
+              <Strong>{f.titleA}: </Strong>
+              {`“${f.quoteA}”`}
+            </Text>
+            <Link href={f.urlA}>{`Open ${f.titleA}`}</Link>
+            <Text>
+              <Strong>{f.titleB}: </Strong>
+              {`“${f.quoteB}”`}
+            </Text>
+            <Link href={f.urlB}>{`Open ${f.titleB}`}</Link>
+            <FixButton
+              payload={{
+                kind: "conflict",
+                titleA: f.titleA,
+                quoteA: f.quoteA,
+                titleB: f.titleB,
+                quoteB: f.quoteB,
+                reasons: [f.issue],
+                outdatedA: outdatedTitles.includes(f.titleA),
+                outdatedB: outdatedTitles.includes(f.titleB),
+              }}
+            />
+            <TicketButton
+              summary={`Docs conflict: ${f.titleA} vs ${f.titleB}`}
+              description={`ContextGuard AI deep scan found a contradiction.\n${f.issue}\n${f.titleA}: ${f.quoteA}\n${f.urlA}\n${f.titleB}: ${f.quoteB}\n${f.urlB}`}
+            />
+          </Stack>
+        </SectionMessage>
+      ))}
+    </Stack>
+  );
+};
 const AskBox = () => {
   const [question, setQuestion] = useState("");
   const [state, setState] = useState({ status: "idle" });

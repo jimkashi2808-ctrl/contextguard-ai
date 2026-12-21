@@ -863,7 +863,7 @@ async function callGeminiAuto(prompt) {
       headers: { "Content-Type": "application/json", "x-goog-api-key": key },
       body: JSON.stringify({
         contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: { temperature: 0.2, maxOutputTokens: 600 },
+        generationConfig: { temperature: 0.2, maxOutputTokens: 1500 },
       }),
     });
 
@@ -1097,5 +1097,107 @@ resolver.define("suggestFix", async (req) => {
     console.log("suggestFix failed:", String(e));
     return { error: "AI layer unavailable right now. Please try again." };
   }
+});
+// ---------- AI deep scan: find contradictions the rules cannot see ----------
+resolver.define("aiConflictScan", async (req) => {
+  const loaded = await loadAllChunks(req);
+  if (loaded.error) {
+    return loaded;
+  }
+
+  const pages = {};
+  for (const c of loaded.chunks) {
+    if (!pages[c.pageId]) {
+      pages[c.pageId] = { title: c.title, url: c.url, text: "" };
+    }
+    pages[c.pageId].text += " " + c.text;
+  }
+  const list = Object.values(pages).slice(0, 15);
+  if (list.length < 2) {
+    return { findings: [], scanned: list.length, dropped: 0 };
+  }
+
+  const docs = list
+    .map(
+      (p, i) => `### PAGE ${i + 1}: ${p.title}\n${p.text.trim().slice(0, 900)}`,
+    )
+    .join("\n\n");
+
+  const prompt =
+    "You are ContextGuard. Below are pages from a company wiki. Find pairs of pages that CONTRADICT each other " +
+    "(rules, numbers, dates, processes, policies, responsibilities). Ignore pages that merely cover different topics. " +
+    "Use ONLY the text given. Return ONLY valid JSON, with no other words, in exactly this shape:\n" +
+    '{"findings":[{"pageA":"<exact title>","pageB":"<exact title>","issue":"<one sentence>",' +
+    '"quoteA":"<words copied exactly from page A, max 25 words>","quoteB":"<words copied exactly from page B, max 25 words>"}]}\n' +
+    'Quotes must be copied word for word. At most 5 findings. If there are none, return {"findings":[]}.\n\n' +
+    docs;
+
+  let ai;
+  try {
+    ai = await callGeminiAuto(prompt);
+  } catch (e) {
+    console.log("aiConflictScan failed:", String(e));
+    return { error: "AI layer unavailable right now. Please try again." };
+  }
+  if (!ai.text) {
+    return { error: ai.error || "The AI did not return a result." };
+  }
+
+  let parsed;
+  try {
+    const clean = ai.text.replace(/```json|```/g, "").trim();
+    const start = clean.indexOf("{");
+    const end = clean.lastIndexOf("}");
+    parsed = JSON.parse(clean.slice(start, end + 1));
+  } catch (e) {
+    console.log("Could not parse AI JSON:", ai.text);
+    return {
+      error: "The AI answer could not be read. Please click the button again.",
+    };
+  }
+
+  // Keep a finding only if both quotes really exist in the pages
+  const norm = (s) =>
+    String(s || "")
+      .toLowerCase()
+      .replace(/[“”"'`]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  const byTitle = {};
+  list.forEach((p) => {
+    byTitle[norm(p.title)] = p;
+  });
+
+  const findings = [];
+  let dropped = 0;
+  for (const f of parsed.findings || []) {
+    const a = byTitle[norm(f.pageA)];
+    const b = byTitle[norm(f.pageB)];
+    const qa = norm(f.quoteA);
+    const qb = norm(f.quoteB);
+    if (
+      a &&
+      b &&
+      a !== b &&
+      qa.length > 5 &&
+      qb.length > 5 &&
+      norm(a.text).includes(qa) &&
+      norm(b.text).includes(qb)
+    ) {
+      findings.push({
+        titleA: a.title,
+        urlA: a.url,
+        quoteA: String(f.quoteA).trim(),
+        titleB: b.title,
+        urlB: b.url,
+        quoteB: String(f.quoteB).trim(),
+        issue: String(f.issue || "").trim(),
+      });
+    } else {
+      dropped++;
+    }
+  }
+
+  return { findings, scanned: list.length, dropped };
 });
 export const handler = resolver.getDefinitions();
