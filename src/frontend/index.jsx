@@ -30,7 +30,12 @@ const TicketButton = ({ summary, description }) => {
       if (res.error) {
         setState({ status: "error", message: res.error });
       } else {
-        setState({ status: "done", key: res.key, url: res.url });
+        setState({
+          status: "done",
+          key: res.key,
+          url: res.url,
+          existing: res.existing,
+        });
       }
     } catch (e) {
       setState({ status: "error", message: String(e) });
@@ -38,7 +43,13 @@ const TicketButton = ({ summary, description }) => {
   };
 
   if (state.status === "done") {
-    return <Link href={state.url}>{`Ticket created: ${state.key}`}</Link>;
+    return (
+      <Link href={state.url}>
+        {state.existing
+          ? `Already tracked in ${state.key}`
+          : `Ticket created: ${state.key}`}
+      </Link>
+    );
   }
 
   return (

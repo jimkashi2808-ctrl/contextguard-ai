@@ -333,6 +333,124 @@ resolver.define("getText", (req) => {
   return "Hello, world!";
 });
 
+// ---------- Reads ALL pages of the space (with paging), returns chunks ----------
+const MAX_PAGES = 150;
+const MAX_CHUNKS = 800;
+
+async function loadAllChunks(req) {
+  const spaceKey =
+    req.context &&
+    req.context.extension &&
+    req.context.extension.space &&
+    req.context.extension.space.key;
+
+  let spacesUrl;
+  if (spaceKey) {
+    spacesUrl = route`/wiki/api/v2/spaces?keys=${spaceKey}`;
+  } else {
+    spacesUrl = route`/wiki/api/v2/spaces?limit=250`;
+  }
+
+  const spacesResponse = await api
+    .asUser()
+    .requestConfluence(spacesUrl, { headers: { Accept: "application/json" } });
+  if (!spacesResponse.ok) {
+    console.log(
+      "Spaces error:",
+      spacesResponse.status,
+      await spacesResponse.text(),
+    );
+    return {
+      error: `Could not read the space (status ${spacesResponse.status})`,
+    };
+  }
+
+  const spacesData = await spacesResponse.json();
+  const space = spaceKey
+    ? spacesData.results[0]
+    : spacesData.results.find((s) =>
+        s.name.toLowerCase().replace(/\s/g, "").includes("contextguard"),
+      );
+  if (!space) {
+    return { error: "Could not find the space to read." };
+  }
+
+  // Read pages 100 at a time until there are no more (or we hit the safety limit)
+  const allPages = [];
+  let cursor = "";
+  let baseUrl = "";
+  let truncated = false;
+
+  while (true) {
+    const pagesUrl = cursor
+      ? route`/wiki/api/v2/spaces/${space.id}/pages?limit=100&body-format=storage&cursor=${cursor}`
+      : route`/wiki/api/v2/spaces/${space.id}/pages?limit=100&body-format=storage`;
+
+    const response = await api
+      .asUser()
+      .requestConfluence(pagesUrl, { headers: { Accept: "application/json" } });
+    if (!response.ok) {
+      console.log("Pages error:", response.status, await response.text());
+      return { error: `Confluence returned status ${response.status}` };
+    }
+
+    const data = await response.json();
+    if (data._links && data._links.base) {
+      baseUrl = data._links.base;
+    }
+    allPages.push(...data.results);
+
+    const next = data._links && data._links.next;
+    if (!next) break;
+    if (allPages.length >= MAX_PAGES) {
+      truncated = true;
+      break;
+    }
+    try {
+      cursor =
+        new URL("https://example.invalid" + next).searchParams.get("cursor") ||
+        "";
+    } catch (e) {
+      cursor = "";
+    }
+    if (!cursor) break;
+  }
+
+  const realPages = allPages.filter(
+    (p) =>
+      !p.title.startsWith("Template -") &&
+      p.title.toLowerCase() !== space.name.toLowerCase(),
+  );
+
+  const chunks = [];
+  for (const page of realPages) {
+    if (chunks.length >= MAX_CHUNKS) {
+      truncated = true;
+      break;
+    }
+    const html = page.body && page.body.storage ? page.body.storage.value : "";
+    const text = htmlToText(html);
+    const pageUrl = baseUrl + (page._links ? page._links.webui : "");
+
+    chunkText(text).forEach((chunk, index) => {
+      chunks.push({
+        pageId: page.id,
+        title: page.title,
+        url: pageUrl,
+        lastEdited: page.version ? page.version.createdAt : null,
+        chunkNumber: index + 1,
+        text: chunk,
+      });
+    });
+  }
+
+  return {
+    spaceName: space.name,
+    pageCount: realPages.length,
+    truncated,
+    chunks,
+  };
+}
 // ---------- Returns just the chunks ----------
 resolver.define("getPages", async (req) => {
   return loadSpaceChunks(req);
@@ -340,7 +458,7 @@ resolver.define("getPages", async (req) => {
 
 // ---------- Returns the list of pages (for the dashboard table) ----------
 resolver.define("getPageList", async (req) => {
-  const loaded = await loadSpaceChunks(req);
+  const loaded = await loadAllChunks(req);
   if (loaded.error) {
     return { error: loaded.error, pages: [] };
   }
@@ -357,7 +475,7 @@ resolver.define("getPageList", async (req) => {
 
 // ---------- Returns outdated pages + possible conflicts ----------
 resolver.define("getFindings", async (req) => {
-  const loaded = await loadSpaceChunks(req);
+  const loaded = await loadAllChunks(req);
   if (loaded.error) {
     return loaded;
   }
@@ -489,6 +607,43 @@ resolver.define("createTicket", async (req) => {
     return { error: "Could not find an issue type in the Jira project." };
   }
 
+  // ---- NEW: look for an existing open ticket with the same title ----
+  const wantedSummary = String(summary || "ContextGuard finding").slice(0, 250);
+  const existingRes = await api
+    .asUser()
+    .requestJira(route`/rest/api/3/search/jql`, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        jql: `project = "${project.key}" AND statusCategory != Done ORDER BY created DESC`,
+        fields: ["summary"],
+        maxResults: 100,
+      }),
+    });
+  if (existingRes.ok) {
+    const existingData = await existingRes.json();
+    const match = (existingData.issues || []).find(
+      (i) => i.fields && i.fields.summary === wantedSummary,
+    );
+    if (match) {
+      let existingUrl = "";
+      try {
+        existingUrl = new URL(match.self).origin + "/browse/" + match.key;
+      } catch (e) {
+        existingUrl = "";
+      }
+      return { key: match.key, url: existingUrl, existing: true };
+    }
+  } else {
+    console.log(
+      "Duplicate check failed:",
+      existingRes.status,
+      await existingRes.text(),
+    );
+  }
   // Step C: create the ticket
   const body = {
     fields: {
@@ -744,7 +899,7 @@ resolver.define("askQuestion", async (req) => {
     return { error: "Please type a question first." };
   }
 
-  const loaded = await loadSpaceChunks(req);
+  const loaded = await loadAllChunks(req);
   if (loaded.error) {
     return loaded;
   }
