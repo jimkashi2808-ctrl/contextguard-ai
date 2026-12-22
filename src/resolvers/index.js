@@ -563,6 +563,7 @@ resolver.define("getFindings", async (req) => {
 resolver.define("createTicket", async (req) => {
   const { summary, description } = req.payload || {};
   const jsonHeaders = { Accept: "application/json" };
+  const siteUrl = await getJiraSiteUrl(req);
 
   // Step A: find a Jira project (prefer one named ContextGuard)
   let projRes = await api
@@ -631,7 +632,7 @@ resolver.define("createTicket", async (req) => {
     if (match) {
       let existingUrl = "";
       try {
-        existingUrl = new URL(match.self).origin + "/browse/" + match.key;
+        existingUrl = siteUrl + "/browse/" + match.key;
       } catch (e) {
         existingUrl = "";
       }
@@ -679,7 +680,7 @@ resolver.define("createTicket", async (req) => {
   const created = await createRes.json();
   let url = "";
   try {
-    url = new URL(created.self).origin + "/browse/" + created.key;
+    url = siteUrl + "/browse/" + created.key;
   } catch (e) {
     url = "";
   }
@@ -1262,5 +1263,25 @@ async function callGeminiRetry(prompt) {
   }
   return { error: `Gemini failed (${lastError})` };
 }
-
+// ---------- Finds your real Jira site address for ticket links ----------
+async function getJiraSiteUrl(req) {
+  try {
+    const res = await api.asUser().requestJira(route`/rest/api/3/serverInfo`, {
+      headers: { Accept: "application/json" },
+    });
+    if (res.ok) {
+      const info = await res.json();
+      if (info.baseUrl) {
+        return String(info.baseUrl).replace(/\/$/, "");
+      }
+    }
+  } catch (e) {
+    console.log("serverInfo failed:", String(e));
+  }
+  if (req.context && req.context.siteUrl) {
+    return String(req.context.siteUrl).replace(/\/$/, "");
+  }
+  // last-resort fallback: the demo site
+  return "https://one-atlas-m4s5o.atlassian.net";
+}
 export const handler = resolver.getDefinitions();
