@@ -212,6 +212,124 @@ const AiScan = ({ knownPairs, outdatedTitles }) => {
     </Stack>
   );
 };
+const AiScanV2 = ({ knownPairs, outdatedTitles }) => {
+  const [state, setState] = useState({ status: "idle" });
+
+  const run = async () => {
+    setState({ status: "loading" });
+    try {
+      const res = await invoke("aiConflictScan");
+      if (res.error) {
+        setState({ status: "error", message: res.error });
+      } else {
+        setState({ status: "done", res });
+      }
+    } catch (e) {
+      setState({ status: "error", message: String(e) });
+    }
+  };
+
+  const res = state.status === "done" ? state.res : null;
+
+  const groups = {};
+  if (res) {
+    res.findings.forEach((f) => {
+      const key = [f.titleA, f.titleB].sort().join("|");
+      if (!groups[key]) {
+        groups[key] = { first: f, issues: [], known: knownPairs.includes(key) };
+      }
+      groups[key].issues.push(f.issue);
+    });
+  }
+  const groupList = Object.values(groups);
+  const newCount = groupList.filter((g) => !g.known).length;
+
+  return (
+    <Stack space="space.100">
+      <Heading size="medium">AI deep scan</Heading>
+      <Text>
+        Finds contradictions the rules can't see, such as policies that
+        disagree. Every finding must quote both pages, and the quotes are
+        checked against the real page text.
+      </Text>
+      <Button
+        appearance="primary"
+        onClick={run}
+        isDisabled={state.status === "loading"}
+      >
+        {state.status === "loading"
+          ? "Scanning with AI..."
+          : "Run AI deep scan"}
+      </Button>
+      {state.status === "error" && <Text>{state.message}</Text>}
+
+      {res && (
+        <Text>
+          {`Checked ${res.scanned} pages. The AI confirmed ${groupList.length} conflicting page pairs (${newCount} not found by the rule-based scan).${
+            res.dropped
+              ? ` ${res.dropped} AI claims were dropped because their quotes were not found in the pages.`
+              : ""
+          }`}
+        </Text>
+      )}
+
+      {groupList.map((g, i) => {
+        const f = g.first;
+        return (
+          <SectionMessage
+            key={i}
+            appearance={g.known ? "warning" : "error"}
+            title={`${f.titleA} vs ${f.titleB}`}
+          >
+            <Stack space="space.100">
+              <Inline space="space.100">
+                {g.known ? (
+                  <Lozenge appearance="default">Also found by rules</Lozenge>
+                ) : (
+                  <Lozenge appearance="new" isBold>
+                    New: found only by AI
+                  </Lozenge>
+                )}
+                <Lozenge appearance="success">Quotes verified</Lozenge>
+              </Inline>
+              {g.issues.map((issue, j) => (
+                <Text key={j}>{`• ${issue}`}</Text>
+              ))}
+              <Text>
+                <Strong>{f.titleA}: </Strong>
+                {`“${f.quoteA}”`}
+              </Text>
+              <Link href={f.urlA}>{`Open ${f.titleA}`}</Link>
+              <Text>
+                <Strong>{f.titleB}: </Strong>
+                {`“${f.quoteB}”`}
+              </Text>
+              <Link href={f.urlB}>{`Open ${f.titleB}`}</Link>
+              <FixButton
+                payload={{
+                  kind: "conflict",
+                  titleA: f.titleA,
+                  quoteA: f.quoteA,
+                  titleB: f.titleB,
+                  quoteB: f.quoteB,
+                  reasons: g.issues,
+                  outdatedA: outdatedTitles.includes(f.titleA),
+                  outdatedB: outdatedTitles.includes(f.titleB),
+                }}
+              />
+              {!g.known && (
+                <TicketButton
+                  summary={`Docs conflict: ${f.titleA} vs ${f.titleB}`}
+                  description={`ContextGuard AI deep scan found a contradiction.\n${g.issues.join("\n")}\n${f.titleA}: ${f.quoteA}\n${f.urlA}\n${f.titleB}: ${f.quoteB}\n${f.urlB}`}
+                />
+              )}
+            </Stack>
+          </SectionMessage>
+        );
+      })}
+    </Stack>
+  );
+};
 const AskBox = () => {
   const [question, setQuestion] = useState("");
   const [state, setState] = useState({ status: "idle" });
@@ -461,7 +579,7 @@ const App = () => {
                 <Text>The pages in this space agree with each other.</Text>
               </SectionMessage>
             )}
-            <AiScan
+            <AiScanV2
               knownPairs={result.conflicts.map((c) =>
                 [c.titleA, c.titleB].sort().join("|"),
               )}

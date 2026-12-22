@@ -1084,7 +1084,7 @@ resolver.define("suggestFix", async (req) => {
       `Detected differences: ${(p.reasons || []).join("; ")}\n\n` +
       "Answer in exactly this format, short and in plain language:\n" +
       "LIKELY CORRECT: which page is more likely correct and why (or that a human must decide).\n" +
-      "PROPOSED FIX: the corrected sentence or paragraph for the page that should change, and the name of that page.\n" +
+      "PROPOSED FIX: the corrected sentence or paragraph for the page that should change, and the exact title of that page (use the real page title, never a placeholder like [Page Name]; if a human must decide, write the proposed wording for BOTH pages).\n" +
       "CHECK BEFORE PUBLISHING: one sentence on what a human must verify.";
   }
 
