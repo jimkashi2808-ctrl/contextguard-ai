@@ -461,6 +461,12 @@ const App = () => {
                 <Text>The pages in this space agree with each other.</Text>
               </SectionMessage>
             )}
+            <AiScan
+              knownPairs={result.conflicts.map((c) =>
+                [c.titleA, c.titleB].sort().join("|"),
+              )}
+              outdatedTitles={Array.from(outdatedTitles)}
+            />
             {result.conflicts.map((c, i) => (
               <SectionMessage
                 key={i}

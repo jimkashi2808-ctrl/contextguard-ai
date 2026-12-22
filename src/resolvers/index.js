@@ -1035,7 +1035,7 @@ resolver.define("askQuestion", async (req) => {
       "If the sources do not contain the answer, say so. " +
       `Question: ${question}\n\nSources:\n${sourceText}`;
 
-    const ai = await callGeminiAuto(prompt);
+    const ai = await callGeminiRetry(prompt);
     if (ai.text) {
       aiAnswer = ai.text;
     } else {
@@ -1088,7 +1088,7 @@ resolver.define("suggestFix", async (req) => {
   }
 
   try {
-    const ai = await callGeminiAuto(prompt);
+    const ai = await callGeminiRetry(prompt);
     if (ai.text) {
       return { text: ai.text };
     }
@@ -1134,7 +1134,7 @@ resolver.define("aiConflictScan", async (req) => {
 
   let ai;
   try {
-    ai = await callGeminiAuto(prompt);
+    ai = await callGeminiRetry(prompt);
   } catch (e) {
     console.log("aiConflictScan failed:", String(e));
     return { error: "AI layer unavailable right now. Please try again." };
@@ -1200,4 +1200,67 @@ resolver.define("aiConflictScan", async (req) => {
 
   return { findings, scanned: list.length, dropped };
 });
+// ---------- AI layer v3: tries several models and retries when Google is busy ----------
+async function callGeminiRetry(prompt) {
+  const key = process.env.GEMINI_API_KEY;
+  if (!key) {
+    return { error: "No GEMINI_API_KEY is set." };
+  }
+
+  let candidates;
+  if (process.env.GEMINI_MODEL) {
+    candidates = [process.env.GEMINI_MODEL];
+  } else {
+    const listed = await listGeminiModels(key);
+    candidates = cachedGeminiModel
+      ? [cachedGeminiModel, ...listed.filter((m) => m !== cachedGeminiModel)]
+      : listed;
+    candidates = candidates.slice(0, 4);
+  }
+  if (candidates.length === 0) {
+    return { error: "No usable Gemini model found for this key." };
+  }
+
+  let lastError = "";
+  for (const model of candidates) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: { temperature: 0.2, maxOutputTokens: 1500 },
+        }),
+      });
+
+      if (response.ok) {
+        const data = await response.json();
+        const parts =
+          data.candidates &&
+          data.candidates[0] &&
+          data.candidates[0].content &&
+          data.candidates[0].content.parts;
+        const text = parts ? parts.map((p) => p.text || "").join("") : "";
+        if (text) {
+          cachedGeminiModel = model;
+          return { text: text.trim() };
+        }
+        lastError = `${model} gave an empty answer`;
+        break;
+      }
+
+      const status = response.status;
+      console.log("Gemini error:", model, status, await response.text());
+      lastError = `${model} returned status ${status}`;
+      if (status === 503 || status === 429) {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        continue;
+      }
+      break;
+    }
+  }
+  return { error: `Gemini failed (${lastError})` };
+}
+
 export const handler = resolver.getDefinitions();
